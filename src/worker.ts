@@ -1,4 +1,4 @@
-import { claimJob ,completeJob,failJob,renewLease} from "./services/jobs";
+import { claimJob ,completeJob,failJob,renewLease,updateJobResult,cancelJob} from "./services/jobs";
 import { runDockerJob } from "./docker";
 import { pool } from "./db";
 
@@ -18,8 +18,10 @@ process.on("SIGTERM", () => {
 async function startLeaseRenewal(id: number,leaseToken: string,controller: AbortController): Promise<{
     stop: () => void;
     lostLease: () => boolean;
+    cancellationRequested: () => boolean;
 }> {
     let leaseLost = false;
+    let cancellationRequested = false;
     let stopped = false;
     let renewalTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -36,6 +38,14 @@ async function startLeaseRenewal(id: number,leaseToken: string,controller: Abort
                 controller.abort();
                 return;
             }
+
+            if (renewedJob.cancel_requested) {
+                cancellationRequested = true;
+                console.log(`Job ${id}: cancellation requested`);
+                controller.abort();
+                return;
+            }
+
         } catch (error) {
             console.error(`Job ${id}: lease renewal failed`, error);
             leaseLost = true;
@@ -61,7 +71,8 @@ async function startLeaseRenewal(id: number,leaseToken: string,controller: Abort
                 clearTimeout(renewalTimer);
             }
         },
-        lostLease: () => leaseLost
+        lostLease: () => leaseLost,
+        cancellationRequested: () => cancellationRequested
     };
 }
 
@@ -96,9 +107,26 @@ async function startWorker() {
                     const result = await runDockerJob(
                         job.image,
                         job.command,
-                        60,
+                        job.timeout_seconds,
                         {signal: controller.signal}
                     );//return the stdout,stderr for checking the results after every step of execution
+
+                    const updatedResult = await updateJobResult(
+                        job.id,
+                        job.attempts,
+                        leaseToken,
+                        "succeeded",
+                        result.stdout,
+                        result.stderr,
+                        result.exitCode,
+                        null
+                    );
+
+                    if (!updatedResult) {
+                        throw new Error(
+                            `Job ${job.id}: failed to update job result for attempt ${job.attempts}`
+                        );
+                    }
 
                     console.log("Job output:", result.stdout);
                     if (lease.lostLease()) {
@@ -119,13 +147,63 @@ async function startWorker() {
 
                 } catch (error) {
 
-                    console.error(`Job ${job.id} failed:`, error);
                     if (lease.lostLease()) {
                         console.warn(
                             `Job ${job.id}: failure was not recorded because lease ownership was lost.`
                         );
                         continue;
                     }
+                    
+                    if (lease.cancellationRequested()) {
+                        console.log(`Job ${job.id}: execution cancelled`);
+                        await updateJobResult(
+                            job.id,
+                            job.attempts,
+                            leaseToken,
+                            "cancelled",
+                            null,
+                            null,
+                            null,
+                            "Job execution cancelled"
+                        );
+                        
+                        const cancelledJob = await cancelJob(job.id,leaseToken);
+                        if (!cancelledJob) {
+                            console.warn(
+                                `Job ${job.id}: cancellation could not be recorded because this worker no longer owns the job.`
+                            );
+                            continue;
+                        }
+                        console.log(`Job ${job.id} is now cancelled`);
+                        continue;
+                    }
+                    
+                    console.error(`Job ${job.id} failed:`, error);
+
+                    const dockerError = error as {
+                        stdout?: string;
+                        stderr?: string;
+                        exitCode?: number;
+                        message?: string;
+                    };
+
+                    const updatedResult = await updateJobResult(
+                        job.id,
+                        job.attempts,
+                        leaseToken,
+                        "failed",
+                        dockerError.stdout ?? null,
+                        dockerError.stderr ?? null,
+                        dockerError.exitCode ?? null,
+                        dockerError.message ?? null
+                    );
+
+                    if (!updatedResult) {
+                        throw new Error(
+                            `Job ${job.id}: failed to update job result for attempt ${job.attempts}`
+                        );
+                    }
+
                     const updatedJob = await failJob(job.id,leaseToken);
 
                     if (!updatedJob) {

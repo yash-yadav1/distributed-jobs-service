@@ -11,7 +11,7 @@ interface DockerJobOptions {
     signal ?: AbortSignal;
 }
 
-export async function runDockerJob( image: string,command: string,timeoutSeconds: number,options : DockerJobOptions={} ): Promise<{ stdout: string; stderr: string }> {
+export async function runDockerJob( image: string,command: string,timeoutSeconds: number,options : DockerJobOptions={} ): Promise<{ stdout: string; stderr: string;exitCode : number }> {
 
     //  Set default resource limits.
     const memoryMB = options.memoryMB ?? 256 ;
@@ -98,7 +98,7 @@ export async function runDockerJob( image: string,command: string,timeoutSeconds
 
 
         //  Create a Promise that rejects when the job times out.
-        const timeoutPromise = new Promise<never>((_, reject) => {
+        const timeoutPromise = new Promise<never>((_, reject) => {//this kind of promise never resolves beacuse the output is only rejected
             timer = setTimeout(async () => {
                 timedOut = true;
 
@@ -163,12 +163,12 @@ export async function runDockerJob( image: string,command: string,timeoutSeconds
             const error = new Error(
                 `Job failed with exit code ${exitCode}`
             ) as Error & {
-                code?: number;
+                exitCode?: number;
                 stdout?: string;
                 stderr?: string;
             };
 
-            error.code = exitCode;
+            error.exitCode = exitCode;
             error.stdout = stdout;
             error.stderr = stderr;
 
@@ -176,7 +176,7 @@ export async function runDockerJob( image: string,command: string,timeoutSeconds
         }
 
         // 12. Return the successful job's output.
-        return { stdout, stderr };
+        return { stdout, stderr,exitCode };
 
     } finally {
 

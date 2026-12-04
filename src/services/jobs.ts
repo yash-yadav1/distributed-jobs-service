@@ -1,4 +1,4 @@
-import {Job,JobStatus} from "../types";
+import { Job, JobStatus, JobResult, JobResultStatus } from "../types";
 import { pool } from "../db";
 import {randomUUID} from "node:crypto";
 
@@ -106,18 +106,32 @@ export async function claimJob() : Promise<Job | undefined>{
         const leaseToken=randomUUID();
 
 
-        const updated=await client.query(
+        const updated = await client.query(
             `UPDATE jobs
-             SET status = 'running',
+            SET status = 'running',
                 attempts = attempts + 1,
                 lease_until = NOW() + INTERVAL '90 seconds',
                 lease_token = $1
-             WHERE id = $2
-             RETURNING *`,
-            [leaseToken,job.id]
+            WHERE id = $2
+            RETURNING *`,
+            [leaseToken, job.id]
         );
+
+        const claimedJob = updated.rows[0];
+
+        await client.query(
+            `INSERT INTO job_results (
+                job_id,
+                attempt_number,
+                status
+            )
+            VALUES ($1, $2, 'running')`,
+            [claimedJob.id, claimedJob.attempts]
+        );
+
         await client.query("COMMIT");
-        return updated.rows[0];
+
+        return claimedJob;
         
     } catch (error) {
         await client.query("ROLLBACK");
@@ -179,5 +193,144 @@ export async function renewLease(id: number ,leaseToken: string ) : Promise<Job 
         `,
         [id, leaseToken]
     );
+    return result.rows[0];
+}
+
+
+export async function createJobResult(
+    jobId: number,
+    attemptNumber: number
+): Promise<JobResult> {
+
+    const result = await pool.query(
+        `INSERT INTO job_results (
+            job_id,
+            attempt_number,
+            status
+        )
+        VALUES ($1, $2, 'running')
+        RETURNING *`,
+        [jobId, attemptNumber]
+    );
+
+    return result.rows[0];
+}
+
+
+export async function updateJobResult(
+    jobId: number,
+    attemptNumber: number,
+    leaseToken: string,
+    status: JobResultStatus,
+    stdout: string | null,
+    stderr: string | null,
+    exitCode: number | null,
+    errorMessage: string | null
+): Promise<JobResult | undefined> {
+
+    const result = await pool.query(
+        `UPDATE job_results
+         SET
+            status = $1,
+            stdout = $2,
+            stderr = $3,
+            exit_code = $4,
+            error_message = $5,
+            finished_at = NOW()
+         WHERE job_id = $6
+            AND attempt_number = $7
+            AND EXISTS (
+                SELECT 1
+                FROM jobs
+                WHERE jobs.id = $6
+                    AND jobs.status = 'running'
+                    AND jobs.lease_token = $8
+            )
+         RETURNING *`,
+        [
+            status,
+            stdout,
+            stderr,
+            exitCode,
+            errorMessage,
+            jobId,
+            attemptNumber,
+            leaseToken
+        ]
+    );
+
+    return result.rows[0];
+}
+
+
+
+//try to cancel the job if possible   ,if queued cancel 
+export async function requestJobCancellation(id: number): Promise<Job | undefined> {
+    const client = await pool.connect();
+    try {
+        await client.query("BEGIN");
+        // First try to cancel a queued job immediately.
+        const queuedResult = await client.query(
+            `
+            UPDATE jobs
+            SET status = 'cancelled'
+            WHERE id = $1
+              AND status = 'queued'
+            RETURNING *
+            `,
+            [id]
+        );
+        if (queuedResult.rows.length > 0) {
+            await client.query("COMMIT");
+            return queuedResult.rows[0];
+        }
+
+        // If it is running, only request cancellation.
+        const runningResult = await client.query(
+            `
+            UPDATE jobs
+            SET cancel_requested = TRUE
+            WHERE id = $1
+              AND status = 'running'
+            RETURNING *
+            `,
+            [id]
+        );
+
+        await client.query("COMMIT");
+        if (runningResult.rows.length > 0) {
+            return runningResult.rows[0];
+        }
+        return undefined;
+
+    } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+
+    } finally {
+        client.release();
+    }
+}
+
+
+//worker uses this function to cancel running job after job cancellation request
+export async function cancelJob( id: number,leaseToken: string): Promise<Job | undefined> {
+
+    const result = await pool.query(
+        `
+        UPDATE jobs
+        SET
+            status = 'cancelled',
+            lease_until = NULL,
+            lease_token = NULL,
+            cancel_requested = FALSE
+        WHERE id = $1
+          AND status = 'running'
+          AND lease_token = $2
+        RETURNING *
+        `,
+        [id, leaseToken]
+    );
+
     return result.rows[0];
 }
