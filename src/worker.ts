@@ -1,6 +1,7 @@
 import { claimJob ,completeJob,failJob,renewLease,updateJobResult,cancelJob} from "./services/jobs";
 import { runDockerJob } from "./docker";
 import { pool } from "./db";
+import { HEARTBEAT_MS,POLL_MS } from "./config";
 
 let isShuttingDown = false;
 
@@ -56,13 +57,13 @@ async function startLeaseRenewal(id: number,leaseToken: string,controller: Abort
         if (!stopped && !leaseLost) {
             renewalTimer = setTimeout(() => {
                 void renew();
-            }, 30_000);
+            }, HEARTBEAT_MS);
         }
     };
 
     renewalTimer = setTimeout(() => {
         void renew();
-    }, 30_000);
+    }, HEARTBEAT_MS);
 
     return {
         stop: () => {
@@ -221,7 +222,7 @@ async function startWorker() {
             } catch (error) {
                 console.error("worker error :",error);
 
-                await new Promise(resolve=>setTimeout(resolve,2000));
+                await new Promise(resolve=>setTimeout(resolve,POLL_MS));
             }
         }
     } finally {

@@ -52,6 +52,7 @@ export async function runDockerJob( image: string,command: string,timeoutSeconds
                 "run",
                 "-d",
                 "--name", containerName,
+                "--label", "jobs-service=true",
                 "--memory", `${memoryMB}m`,
                 "--cpus", String(cpus),
                 "--pids-limit", String(pidslimit),

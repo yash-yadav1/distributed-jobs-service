@@ -1,7 +1,6 @@
 import { pool } from "./db";
 import { reapExpiredJobs } from "./services/reaper";
-
-const REAPER_INTERVAL_MS = 10_000;
+import { REAPER_POLL_MS } from "./config";
 
 async function startReaper(): Promise<void> {
     console.log("Lease reaper started");
@@ -28,7 +27,7 @@ async function startReaper(): Promise<void> {
         }
 
         await new Promise(resolve =>
-            setTimeout(resolve, REAPER_INTERVAL_MS)
+            setTimeout(resolve, REAPER_POLL_MS)
         );
     }
 }

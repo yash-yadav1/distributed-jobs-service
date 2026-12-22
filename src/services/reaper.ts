@@ -19,8 +19,7 @@ export async function reapExpiredJobs(): Promise<ReapedJob[]> {
             SELECT id,attempts,max_retries
             FROM jobs
             WHERE status = 'running'
-                AND lease_until IS NOT NULL
-                AND lease_until < NOW()
+                AND lease_until IS  NULL OR lease_until < NOW()
             FOR UPDATE
         `);
         if(expiredJobs.rows.length === 0){
@@ -44,9 +43,9 @@ export async function reapExpiredJobs(): Promise<ReapedJob[]> {
                 [job.id, job.attempts]
             );
             if (result.rows.length === 0) {
-                throw new Error(
-                    `Reaper consistency error: Job ${job.id} ` +
-                    `has no running result for attempt ${job.attempts}`
+                console.warn(
+                    `Reaper: job ${job.id} attempt ${job.attempts} had no running result row ` +
+                    `(worker likely died after recording the result)`
                 );
             }
         }
