@@ -1,8 +1,22 @@
+CREATE TABLE IF NOT EXISTS users (
+    id SERIAL PRIMARY KEY,
+    username TEXT NOT NULL,
+    email TEXT NOT NULL,
+    password_hash TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS users_email_unique ON users (LOWER(email));
+
+
 CREATE TABLE IF NOT EXISTS projects (
     id SERIAL PRIMARY KEY,
     name TEXT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE
 );
+
+CREATE INDEX IF NOT EXISTS idx_projects_user_id ON projects(user_id);
 
 
 CREATE TABLE IF NOT EXISTS jobs (
@@ -16,7 +30,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     STATUS TEXT NOT NULL DEFAULT 'queued'
         CHECK(
             status IN (
-                'queued','dead','failed','succeeded','running'
+                'queued','dead','failed','succeeded','running','cancelled'
             )
         ),
 
@@ -29,12 +43,17 @@ CREATE TABLE IF NOT EXISTS jobs (
         CHECK (max_retries>=0),
 
     lease_until TIMESTAMPTZ NULL,
-    lease_token UUID NULL,
 
     timeout_seconds INTEGER NOT NULL DEFAULT 60
-        CHECK (timeout_seconds > 0)
+        CHECK (timeout_seconds > 0),
+    
+    lease_token UUID NULL,
+    cancel_requested BOOLEAN NOT NULL DEFAULT false,
+    run_after TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    idempotency_key TEXT
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_idempotency ON jobs (project_id, idempotency_key) WHERE idempotency_key IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS job_results (
     id SERIAL PRIMARY KEY,
@@ -48,7 +67,7 @@ CREATE TABLE IF NOT EXISTS job_results (
     status TEXT NOT NULL 
         CHECK (
             status IN (
-                'succeeded','failed'
+                'running','succeeded','failed','cancelled'
             )
         ),
     
