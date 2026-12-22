@@ -9,12 +9,12 @@ export async function handleProjectsRoute(
     res: http.ServerResponse
 ): Promise<boolean> {
     const url = req.url ?? "";
-
+    const userId = req.user!.userId;
 
     //GET projects
     if (req.method === "GET" && url === "/projects") {
         try {
-            const projects = await getProjects();
+            const projects = await getProjects(userId);
 
             sendJson(res, 200, projects);
         } catch (error) {
@@ -36,10 +36,10 @@ export async function handleProjectsRoute(
         }
         
         try {
-            const project = await getProject(projectId);
+            const project = await getProject(projectId,userId);
 
             if (!project) {
-                sendJson(res,404,"Project not found");
+                sendError(res,404,"Project not found");
                 return true;
             }
             sendJson(res,200,project);
@@ -53,7 +53,7 @@ export async function handleProjectsRoute(
     }
 
 
-    //PATCH project 
+    //PATCH project  :id
     if(req.method=="PATCH" && req.url?.startsWith("/projects/") ){
 
         const projectId = parseId(req.url?.split("/")[2]);
@@ -62,14 +62,22 @@ export async function handleProjectsRoute(
             return true;
         }
 
+        // read the body: a failure here really is the client's fault
+        let data: Awaited<ReturnType<typeof readJsonBody>>;
         try {
-            const data = await readJsonBody(req);
-            if (!isValidString(data.name)) {
-                sendError(res, 400, "Valid project name is required");
-                return true;
-            }
+            data = await readJsonBody(req);
+        } catch {
+            sendError(res, 400, "Invalid JSON");
+            return true;
+        }
 
-            const project = await updateProject(projectId, data.name);
+        if (!isValidString(data.name)) {
+            sendError(res, 400, "Valid project name is required");
+            return true;
+        }
+        
+        try {
+            const project = await updateProject(data.name,projectId,userId);
             if (!project) {
                 sendError(res, 404, "Project not found");
                 return true;
@@ -78,7 +86,7 @@ export async function handleProjectsRoute(
 
         } catch (error) {
             console.error("Error updating project:", error);
-            sendError(res, 400, "Invalid JSON");
+            sendError(res, 500, "Failed to update project");
         }
         return true;
     }
@@ -87,14 +95,22 @@ export async function handleProjectsRoute(
     //POST projects -> to create projects
     if (req.method === "POST" && req.url === "/projects") {
 
+        // read the body: a failure here really is the client's fault
+        let data: Awaited<ReturnType<typeof readJsonBody>>;
         try {
-            const data = await readJsonBody(req);
-            if (!isValidString(data.name)) {
-                sendError(res, 400, "Valid project name is required");
-                return true;
-            }
+            data = await readJsonBody(req);
+        } catch {
+            sendError(res, 400, "Invalid JSON");
+            return true;
+        }
 
-            const project = await createProject(data.name);
+        if (!isValidString(data.name)) {
+            sendError(res, 400, "Valid project name is required");
+            return true;
+        }
+
+        try {   
+            const project = await createProject(data.name,userId);
             sendJson(res,201,project);
 
         } catch (error) {

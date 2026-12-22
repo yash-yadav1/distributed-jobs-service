@@ -1,35 +1,81 @@
 import { Job, JobStatus, JobResult, JobResultStatus } from "../types";
 import { pool } from "../db";
 import {randomUUID} from "node:crypto";
+import { LEASE_SECONDS } from "../config";
 
-const validStatuses : JobStatus[] = ["queued" , "running" , "succeeded" , "failed" , "dead"];
+const validStatuses : JobStatus[] = ["queued" , "running" , "succeeded" , "failed" , "dead","cancelled"];
+const BASE_DELAY_SECONDS = 2;
+const MAX_DELAY_SECONDS = 300;
 
-export async function createJob(project_id: number , command:string ,image:string) : Promise<Job>{
+type CreateJobResult =
+    | { job: Job; created: boolean }
+    | { error: "not_found" | "conflict" };
+
+export async function createJob(project_id: number ,command:string ,image:string,userId: number,idempotencyKey: string | null) : Promise<CreateJobResult>{
     const result = await pool.query(
-        `INSERT INTO jobs (project_id,command, image, status)
-         VALUES ($1, $2, $3,$4)
+        `INSERT INTO jobs (project_id,command,image,status,idempotency_key)
+         SELECT p.id,$2::text,$3::text,$4::text,$5::text
+         FROM projects p
+         WHERE p.id=$1 AND p.user_id=$6
+         ON CONFLICT (project_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
          RETURNING *`,
-        [project_id,command, image, "queued"]
+        [project_id,command, image, "queued",idempotencyKey,userId]
     );
-    return result.rows[0];
+    // a. a row came back: a brand new job
+    if (result.rows.length > 0) {
+        return { job: result.rows[0], created: true };
+    }
+
+    // b. no row and no key: the only possible reason is the ownership check
+    if (idempotencyKey === null) {
+        return { error: "not_found" };
+    }
+
+    // c. no row but a key was given: duplicate key OR someone else's project
+    const existing = await pool.query(
+        `SELECT j.*
+         FROM jobs j
+         JOIN projects p ON p.id = j.project_id
+         WHERE j.project_id = $1 AND j.idempotency_key = $2 AND p.user_id = $3`,
+        [project_id, idempotencyKey, userId]
+    );
+
+    if (existing.rows.length === 0) {
+        return { error: "not_found" };
+    }
+
+    const job: Job = existing.rows[0];
+
+    if (job.command !== command || job.image !== image) {
+        return { error: "conflict" };
+    }
+
+    return { job, created: false };
 }
 
 
-export async function getJobs():Promise<Job[]> {
+export async function getJobs(userId: number):Promise<Job[]> {
     const result=await pool.query(
-        "SELECT * FROM jobs ORDER BY id"
+                    `SELECT j.*
+                    FROM jobs j
+                    JOIN projects p ON p.id = j.project_id
+                    WHERE p.user_id = $1
+                    ORDER BY j.id`,[userId]
     );
     return result.rows;
 }
 
-export async function getJob(id: number): Promise <Job | undefined> {
+export async function getJob(id: number,userId: number): Promise <Job | undefined> {
     const result=await pool.query(
-        "SELECT * FROM jobs where id=$1",[id]
-    );
+                    `SELECT j.*
+                     FROM jobs j
+                    JOIN projects p ON p.id = j.project_id
+                    WHERE j.id = $1 AND p.user_id = $2`,[id,userId]
+                );
     return result.rows[0];
 }
 
-export async function updateJobStatus(id: number,status : JobStatus) : Promise<{job?: Job,error?: string}> {
+export async function updateJobStatus(status : JobStatus,id: number,userId: number) : Promise<{job?: Job,error?: string}> {
 
     if (!validStatuses.includes(status)) {
         return {error: "invalid status "};
@@ -46,13 +92,18 @@ export async function updateJobStatus(id: number,status : JobStatus) : Promise<{
          lease_token=NULL
          WHERE id = $2
          AND status = 'queued'
+         AND project_id IN (SELECT id FROM projects WHERE user_id = $3)
          RETURNING *`,
-        [status, id]
+        [status, id,userId]
     );
 
     if (result.rows.length === 0) { 
         const existing = await pool.query( 
-            `SELECT id, status FROM jobs WHERE id = $1`, [id] 
+            `SELECT id, status 
+             FROM jobs 
+             WHERE id = $1
+             AND project_id IN (SELECT id FROM projects WHERE user_id = $2)`, 
+             [id,userId] 
         ); 
 
         if (existing.rows.length === 0) { 
@@ -71,13 +122,14 @@ export async function updateJobStatus(id: number,status : JobStatus) : Promise<{
 }
 
 
-export async function getJobsByProject(projectId: number) : Promise<Job[]>{
+export async function getJobsByProject(projectId: number,userId: number) : Promise<Job[]>{
     const result = await pool.query(
-        `SELECT *
-         FROM jobs
-         WHERE project_id = $1
+        `SELECT j.*
+         FROM jobs j
+         JOIN projects p on p.id=j.project_id
+         WHERE j.project_id = $1 AND p.user_id=$2
          ORDER BY id`,
-        [projectId]
+        [projectId,userId]
     );
 
     return result.rows;
@@ -93,6 +145,7 @@ export async function claimJob() : Promise<Job | undefined>{
             SELECT *
             FROM jobs
             WHERE status = 'queued'
+            AND run_after <= NOW()
             ORDER BY id
             LIMIT 1
             FOR UPDATE SKIP LOCKED
@@ -110,11 +163,11 @@ export async function claimJob() : Promise<Job | undefined>{
             `UPDATE jobs
             SET status = 'running',
                 attempts = attempts + 1,
-                lease_until = NOW() + INTERVAL '90 seconds',
+                lease_until = NOW() + make_interval(secs => $3::float8),
                 lease_token = $1
             WHERE id = $2
             RETURNING *`,
-            [leaseToken, job.id]
+            [leaseToken, job.id,LEASE_SECONDS]
         );
 
         const claimedJob = updated.rows[0];
@@ -157,7 +210,7 @@ export async function completeJob(id : number,leaseToken: string,status: "succee
     return result.rows[0];
 }
 
-
+const cap=300;
 export async function failJob(id: number ,leaseToken: string) : Promise<Job | undefined > {
     const result=await pool.query(
         `
@@ -167,6 +220,13 @@ export async function failJob(id: number ,leaseToken: string) : Promise<Job | un
                 THEN 'queued'
                 ELSE 'dead'
             END,
+            run_after = NOW() + INTERVAL '1 second' * (
+                random() *                                
+                LEAST(
+                    $4::float8,                           
+                    $3::float8 * POWER(2, attempts - 1)   
+                )
+            ),
             lease_until = NULL,
             lease_token = NULL
         WHERE id = $1
@@ -174,7 +234,7 @@ export async function failJob(id: number ,leaseToken: string) : Promise<Job | un
             AND lease_token = $2
          RETURNING *
         `
-        ,[id,leaseToken]
+        ,[id,leaseToken,BASE_DELAY_SECONDS,MAX_DELAY_SECONDS]
     );
     return result.rows[0];
 }
@@ -184,14 +244,14 @@ export async function renewLease(id: number ,leaseToken: string ) : Promise<Job 
     const result= await  pool.query(
         `
         UPDATE jobs
-        SET lease_until = NOW() + INTERVAL '90 seconds'
+        SET lease_until = NOW() + make_interval(secs => $3::float8)
         WHERE id = $1
           AND status = 'running'
           AND lease_token = $2
           AND lease_until > NOW()
         RETURNING *
         `,
-        [id, leaseToken]
+        [id, leaseToken,LEASE_SECONDS]
     );
     return result.rows[0];
 }
@@ -265,7 +325,7 @@ export async function updateJobResult(
 
 
 //try to cancel the job if possible   ,if queued cancel 
-export async function requestJobCancellation(id: number): Promise<Job | undefined> {
+export async function requestJobCancellation(id: number,userId: number): Promise<Job | undefined> {
     const client = await pool.connect();
     try {
         await client.query("BEGIN");
@@ -276,9 +336,10 @@ export async function requestJobCancellation(id: number): Promise<Job | undefine
             SET status = 'cancelled'
             WHERE id = $1
               AND status = 'queued'
+              AND project_id IN (SELECT id FROM projects WHERE user_id = $2)
             RETURNING *
             `,
-            [id]
+            [id,userId]
         );
         if (queuedResult.rows.length > 0) {
             await client.query("COMMIT");
@@ -292,9 +353,10 @@ export async function requestJobCancellation(id: number): Promise<Job | undefine
             SET cancel_requested = TRUE
             WHERE id = $1
               AND status = 'running'
+              AND project_id IN (SELECT id FROM projects WHERE user_id = $2)
             RETURNING *
             `,
-            [id]
+            [id,userId]
         );
 
         await client.query("COMMIT");

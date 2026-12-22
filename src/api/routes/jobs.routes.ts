@@ -11,11 +11,11 @@ export async function handleJobsRoute(
 ): Promise<boolean> {
 
     const url = req.url ?? "";
-
+    const userId = req.user!.userId;
     //get :jobs
     if (req.method === "GET" && url === "/jobs") {
         try {
-            const jobs = await getJobs();
+            const jobs = await getJobs(userId);
 
             sendJson(res, 200, jobs);
         } catch (error) {
@@ -36,7 +36,7 @@ export async function handleJobsRoute(
         }
 
         try {
-            const job = await getJob(jobId);
+            const job = await getJob(jobId,userId);
             if (!job) {
                 sendError(res, 404, "Job not found");
                 return true;
@@ -60,7 +60,7 @@ export async function handleJobsRoute(
         }
 
         try {
-            const jobs = await getJobsByProject(projectId);
+            const jobs = await getJobsByProject(projectId,userId);
             sendJson(res,200,jobs);
 
         } catch (error) {
@@ -79,15 +79,25 @@ export async function handleJobsRoute(
             return true;
         }
 
+        // read the body: a failure here really is the client's fault
+        let data: Awaited<ReturnType<typeof readJsonBody>>;
         try {
-            const data = await readJsonBody(req);
+            data = await readJsonBody(req);
+        } catch {
+            sendError(res, 400, "Invalid JSON");
+            return true;
+        }
+
+
+        try {
             if (!isValidJobStatus(data.status)) {
                 sendError(res, 400, "Invalid job status");
                 return true;
             }
             const result = await updateJobStatus(
-                jobId,
                 data.status
+                ,jobId
+                ,userId
             );
             if (result.error) {
                 sendError(
@@ -100,8 +110,8 @@ export async function handleJobsRoute(
             sendJson(res, 200, result.job);
 
         } catch (error) {
-            console.log("Database ERROR:", error);
-            sendError(res, 400, "Invalid JSON");
+            console.error("Error updating job:", error);
+            sendError(res, 500, "Failed to update job");
         }
         return true;
     }
@@ -117,20 +127,49 @@ export async function handleJobsRoute(
             return true;
         }
 
-        try{
-            const data= await readJsonBody(req);
-            if (!isValidString(data.command) || !isValidString(data.image) ) {
 
-                sendError(res, 400, "Valid command and image are required");
+        // read the body: a failure here really is the client's fault
+        let data: Awaited<ReturnType<typeof readJsonBody>>;
+        try {
+            data = await readJsonBody(req);
+        } catch {
+            sendError(res, 400, "Invalid JSON");
+            return true;
+        }
+
+        // validate: no try needed, these are plain checks
+        if (!isValidString(data.command) || !isValidString(data.image)) {
+            sendError(res, 400, "Valid command and image are required");
+            return true;
+        }
+
+        //idempotency key checks
+        const rawKey = req.headers["idempotency-key"];
+        let idempotencykey: string | null = null;
+        if (rawKey !== undefined) {
+            if (typeof rawKey !== "string" || rawKey.length === 0 || rawKey.length > 255) {
+                sendError(res, 400, "Invalid Idempotency-Key");
+                return true;
+            }
+            idempotencykey = rawKey;
+        }
+
+        try{
+            const result = await createJob(projectId,data.command,data.image,userId,idempotencykey);
+            if ("error" in result) {
+                if (result.error === "not_found") {
+                    sendError(res, 404, "Project not found");
+                } else {
+                    sendError(res, 409, "Idempotency key reused with a different request");
+                }
                 return true;
             }
 
-            const job = await createJob(projectId,data.command,data.image);
-            sendJson(res, 201, job);
+            sendJson(res, result.created ? 201 : 200, result.job);
 
         }catch(error) {
-            console.error("INVALID JSON : ",error);
-            sendError(res,400,"INVALID JSON");
+            console.error("Error creating job:", error);
+            sendError(res, 500, "Failed to create job");
         }
         return true;
     }   
@@ -145,7 +184,7 @@ export async function handleJobsRoute(
         }
 
         try {
-            const job = await requestJobCancellation(jobId);
+            const job = await requestJobCancellation(jobId,userId);
             if (!job) {
                 sendError(res, 404, "Job not found or cannot be cancelled");
                 return true;
