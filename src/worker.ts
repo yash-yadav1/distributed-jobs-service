@@ -84,7 +84,9 @@ async function startWorker() {
     try {
         while(!isShuttingDown){
             try{
-                const job= await claimJob();
+                const before = performance.now();
+                const job = await claimJob();
+                if (job) console.log(`CLAIM_MS ${(performance.now() - before).toFixed(2)}`);
 
                 if(!job){
                     if (isShuttingDown) break;
