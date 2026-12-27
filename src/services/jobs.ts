@@ -210,7 +210,6 @@ export async function completeJob(id : number,leaseToken: string,status: "succee
     return result.rows[0];
 }
 
-const cap=300;
 export async function failJob(id: number ,leaseToken: string) : Promise<Job | undefined > {
     const result=await pool.query(
         `
