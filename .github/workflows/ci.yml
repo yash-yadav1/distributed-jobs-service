@@ -1,0 +1,56 @@
+name: CI
+
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    services:
+      postgres:    # empty database for this run
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: jobsdb
+        ports:
+          - 5432:5432
+        options: >-    #  >-	join the lines below into one line
+          --health-cmd "pg_isready -U postgres -d jobsdb"   
+          --health-interval 5s
+          --health-retries 10
+
+        # --health-cmd	the command that asks "are you ready?"
+        # --health-interval 5s	ask every 5 seconds
+        # --health-retries 10	give up after 10 failures
+
+    steps:      # download your code
+    - name: Get the code
+      uses: actions/checkout@v7
+
+    - name: Set up Node
+      uses: actions/setup-node@v7
+      with:
+        node-version: 24
+
+    - name: Install packages
+      run: npm ci      # install exact versions
+
+    - name: Create the tables
+      run: docker exec -i ${{ job.services.postgres.id }} psql -v ON_ERROR_STOP=1 -U postgres -d jobsdb < schema.sql
+    
+    - name: Download test images
+      run: |
+        docker pull alpine
+        docker pull ubuntu
+        docker pull python:3.12-alpine
+
+    - name: Check types
+      run: |
+        npx tsc --noEmit
+        npx tsc --noEmit -p tests
+
+    - name: Run tests
+      run: npm test
+
