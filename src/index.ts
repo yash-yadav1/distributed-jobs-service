@@ -9,6 +9,7 @@ import { handleProjectsRoute } from "./api/routes/projects.routes";
 import { handleAuthRoute } from "./api/routes/auth.routes";
 import { sendError } from "./utils/http";
 import { authenticateToken } from "./middleware/auth.middleware";
+import { allowRequest } from "./middleware/rateLimit";
 
 const server=http.createServer(async (req,res)=>{
     
@@ -25,6 +26,12 @@ const server=http.createServer(async (req,res)=>{
             return;
         } 
 
+        if (!(await allowRequest(req.user!.userId))) {
+            res.setHeader("Retry-After", "1");
+            sendError(res, 429, "Too many requests");
+            return;
+        }
+        
         if (await handleJobsRoute(req,res) ) {
             return;
         }
@@ -44,4 +51,4 @@ const server=http.createServer(async (req,res)=>{
 
 });
 
-server.listen(3000);
+server.listen(Number(process.env.PORT ?? 3000));
